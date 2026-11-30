@@ -1,28 +1,33 @@
+# Ambientes e artefatos de compilação
 .venv/
-bin/
 __pycache__/
 *.pyc
 *.o
 *.exe
+**/bin/
 
-inputs/**/*.bin
-inputs/SHA256SUMS
+# Entradas binárias (regeneradas por scripts/generate_inputs.py)
+**/inputs/double/
+**/inputs/float/
+**/inputs/**/*.bin
+**/inputs/SHA256SUMS
 
-results/quick_*/
-results/full_*/raw/
-results/*/accuracy_tmp/
+# Resultados das campanhas e da comparação
+**/results/
+comparacao_otimizacoes/results/
 
-condor/logs/
-condor/dryrun.ad
+# Logs do HTCondor
+**/condor/*.out
+**/condor/*.err
+**/condor/*.log
+**/condor/logs/
 job_input.tar.gz
 
+# Pacotes e temporários
 *.zip
 *.tar.gz
 *.save
 *.bak
 *.bak_*
-
 tmp/
 output/
-GUIA_ESTUDO_PROJETO.tex
-GUIA_ESTUDO_PROJETO.pdf

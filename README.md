@@ -1,253 +1,422 @@
-# Pipeline de medição do TCC2 (revisão de outubro de 2026)
+<div align="center">
 
-Máquina alvo: sarue, HP ProLiant DL360e Gen8, 1 × Xeon E5-2407 v2 (4 núcleos,
-sem Hyper-Threading, sem Turbo Boost, AVX sem FMA, L3 de 10 MB), 32 GB.
+# Desempenho, Energia e Precisão em Operações Matriciais Aproximadas em Software
 
-## O que mudou e por quê
+**Código experimental do Trabalho de Conclusão de Curso (TCC2) — Ciência da Computação, UFT**
 
-| Problema na campanha de 22/09 | Correção |
-|---|---|
-| `perf` media o programa inteiro (leitura, cópias, alocação, checksum). Nas convoluções isso era da mesma ordem do kernel. | O programa mede só o kernel com `clock_gettime` e liga e desliga o `perf` em volta do lote de repetições (`perf stat --delay=-1 --control`). Tempo, contadores e energia cobrem a mesma região. |
-| Uma execução do kernel por processo, ~10 ms nas convoluções, CV ~18%. | O kernel repete até somar `TCC2_MIN_TIME` (0,2 s, mínimo 3 repetições), com aquecimento descartado; o programa informa a mediana. Contadores e energia são divididos por `Reps`. |
-| `time_p2` era cópia de `time_p1`. | Cada passada tem seu próprio tempo, medido pelo programa. |
-| GEMM em ordem i, j, k: `b` lida por coluna e soma serial (~1 GFLOP/s, `float` igual a `double`). | Ordem i, k, j dentro dos blocos: laço interno contíguo e vetorizado. Mesma ordem de acumulação, mesmo arredondamento. |
-| Convolução com redução no laço de 3 a 7 iterações. | Laço interno percorre as colunas da saída (vetorizado). |
-| `skip_k` multiplicava pela escala em todo termo. | Escala aplicada uma vez por `a[i][k]`. |
-| Grau de aproximação fixo no código. | `--step S` em tempo de execução; completa e aproximada usam o mesmo binário. |
-| `skip_kernel` falhava com kernels de soma zero. | Reescala pela norma L1 (igual à anterior para kernels positivos). |
-| Kernel aleatório, GEMM só com valores positivos. | Kernels `rand`, `gauss` e `sobel`; GEMM com distribuições 0 (uniforme) e 1 (normal). |
-| Erro relativo médio explodia com referência perto de zero. | Métrica principal `error_rel_norm` = ‖C − R‖ / ‖R‖, mais PSNR; borda da convolução excluída. |
-| Sem erro combinado contra a referência. | Comparação `combined`: `float` aproximado contra `double` completo. |
-| Energia citada como motivação, mas não medida. | Terceira passada do `perf` com RAPL (pacote e DRAM), potência ociosa no início e no fim, energia por execução, energia acima do ocioso e EDP. |
-| Governor e núcleo podiam variar entre campanhas. | Usa `powersave` como condição fixa e prende o processo à CPU 3; registra governador, frequência, turbo, slot do Condor e carga da máquina. |
-| Binário compilado fora do nó de execução. | `run_benchmark.sh` recompila e valida no próprio nó. |
-| Falha no meio perdia a campanha. | `--resume <diretório>`. |
-| Gráficos com legendas dentro dos eixos, tapando dados. | `generate_plots.py` reescrito: legenda única abaixo dos painéis, fora da área de desenho; cores validadas para daltonismo; marcador e estilo de linha redundantes à cor. |
+![C](https://img.shields.io/badge/C11-GCC%209.4-00599C?logo=c&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-perf%20%E2%89%A5%205.11-FCC624?logo=linux&logoColor=black)
+![HTCondor](https://img.shields.io/badge/HTCondor-jobs-6E4C9E)
+![Medições](https://img.shields.io/badge/medi%C3%A7%C3%B5es%20brutas-52.200-2E8B57)
 
-## Verificação do servidor antes da campanha
+*Vinícius Wanderley Arruda · Orientador: Prof. Dr. Tiago da Silva Almeida*
 
-Execute os comandos desta seção na raiz do projeto. Não submeta a campanha
-completa enquanto o teste `--quick` não terminar corretamente.
+</div>
 
-### 1. Ferramentas e versões
+---
 
-```bash
-command -v gcc make python3 perf taskset sha256sum mkfifo condor_submit
-gcc --version | head -n1
-perf --version
-condor_version | head -n1
-python3 -c "import numpy, pandas, matplotlib, scipy; print('Dependencias Python: OK')"
+## Sumário
+
+- [Sobre o trabalho](#sobre-o-trabalho)
+- [Estrutura do repositório](#estrutura-do-repositório)
+- [Desenho experimental](#desenho-experimental)
+- [Ambiente em que o experimento foi executado](#ambiente-em-que-o-experimento-foi-executado)
+- [Como reproduzir](#como-reproduzir)
+- [Como as campanhas foram executadas](#como-as-campanhas-foram-executadas)
+- [Dados gerados](#dados-gerados)
+- [Principais resultados](#principais-resultados)
+- [Como citar](#como-citar)
+
+---
+
+## Sobre o trabalho
+
+Este repositório contém os programas, scripts e arquivos de configuração usados
+para avaliar, em **software serial**, dois mecanismos de computação aproximada:
+
+| Mecanismo | Onde | O que faz |
+|---|---|---|
+| **Redução de precisão** | todas as operações | troca `double` (64 bits) por `float` (32 bits) mantendo todas as operações |
+| **`skip_kernel`** | correlação 2D | visita apenas as posições do filtro com índices múltiplos do passo `s` e reescala os pesos pela norma L1 |
+| **`skip_k`** | GEMM blocada | visita apenas os índices `k = 0, s, 2s, …` do somatório e escala o resultado por `N / ⌈N/s⌉` |
+
+As operações avaliadas são a **correlação bidimensional válida** (em duas
+organizações de memória: contígua e por linhas) e uma **multiplicação de
+matrizes blocada própria** (GEMM, nas variantes DGEMM e SGEMM). Em cada
+configuração são medidos tempo, contadores de hardware (`perf`), energia do
+pacote (RAPL) e erro numérico.
+
+> **Nota de nomenclatura.** Os nomes de arquivos e binários usam
+> `conv_*`/“convolução” por herança do projeto original. O código calcula a
+> **correlação cruzada válida** (sem inverter o filtro), convenção usada em
+> aprendizado profundo.
+
+---
+
+## Estrutura do repositório
+
+```text
+matrix_convolution/
+├── matrix_convolution_o0/      # campanha -O0  (referência sem otimização)
+├── matrix_convolution_01/      # campanha -O1
+├── matrix_convolution_02/      # campanha -O2
+├── matrix_convolution_03/      # campanha -O3
+├── matrix_convolution_0s/      # campanha -Os
+├── comparacao_otimizacoes/     # pós-processamento que compara as cinco campanhas
+├── docs/
+│   ├── AMBIENTE_SARUE.md               # registro completo do servidor
+│   └── SHA256SUMS_entradas_referencia.txt  # hashes das entradas usadas
+├── CITATION.cff
+└── README.md
 ```
 
-Todos os caminhos e a confirmação das dependências Python precisam ser
-exibidos. Se a importação falhar, prepare o ambiente antes de continuar:
+As cinco pastas `matrix_convolution_*` são **cópias idênticas do mesmo
+pipeline** (commit `1132020` deste repositório). A **única diferença** entre
+elas é a linha `CFLAGS` do `Makefile`:
+
+| Pasta | Flag | Observação |
+|---|---|---|
+| `matrix_convolution_o0` | `-O0` | letra **o** + zero |
+| `matrix_convolution_01` | `-O1` | zero + um |
+| `matrix_convolution_02` | `-O2` | zero + dois |
+| `matrix_convolution_03` | `-O3` | zero + três |
+| `matrix_convolution_0s` | `-Os` | zero + **s** |
+
+Cada campanha foi mantida em uma pasta separada para que os binários, as
+entradas e os resultados de um nível de otimização nunca se misturem com os de
+outro.
+
+Dentro de cada campanha:
+
+```text
+matrix_convolution_XX/
+├── program/
+│   ├── matrix_bench.c      # kernels (correlação contígua, por linhas e GEMM), medição e perf --control
+│   ├── validate.c          # compara cada kernel com uma implementação ingênua
+│   └── input_format.h      # formato binário das entradas (cabeçalho de 40 bytes)
+├── scripts/
+│   ├── generate_inputs.py  # gera as entradas fixas (SplitMix64) em float e double
+│   ├── run_benchmark.sh    # executa a campanha (--quick ou --full)
+│   ├── parse_results.py    # consolida os CSVs e verifica integridade
+│   ├── collect_accuracy.py # calcula as métricas de erro fora da região medida
+│   ├── generate_plots.py   # gera as figuras da campanha
+│   ├── prepare_analysis_data.py
+│   └── reset_generated.sh
+├── condor/campanha_full.sub  # arquivo de submissão do HTCondor
+├── inputs/README.md          # os .bin são gerados localmente (não versionados)
+├── Makefile
+├── requirements.txt
+└── README.md                 # manual detalhado do pipeline
+```
+
+> As entradas binárias (~330 MiB por campanha) e os resultados brutos **não
+> são versionados**. As entradas são determinísticas e podem ser regeneradas
+> bit a bit; os hashes de referência estão em
+> [`docs/SHA256SUMS_entradas_referencia.txt`](docs/SHA256SUMS_entradas_referencia.txt).
+
+---
+
+## Desenho experimental
+
+```mermaid
+flowchart LR
+    A[generate_inputs.py<br/>SplitMix64] -->|.bin float| B
+    A -->|.bin double| B
+    B[make validate<br/>6 validadores] --> C[run_benchmark.sh --full]
+    C --> P1[P1: instruções, ciclos,<br/>referências e falhas de cache]
+    C --> P2[P2: desvios, falhas de predição,<br/>L1d e LLC]
+    C --> P3[P3: energia RAPL<br/>power/energy-pkg]
+    P1 & P2 & P3 --> D[parse_results.py<br/>collect_accuracy.py]
+    D --> E[generate_plots.py]
+    D --> F[comparacao_otimizacoes]
+```
+
+### Grade de parâmetros (perfil `--full`)
+
+| Fator | Valores |
+|---|---|
+| Dimensão `N` | 512, 1024, 2048 |
+| Precisão | `double`, `float` (binários e entradas separados) |
+| Distribuições da correlação | uniforme positiva, normal padrão, exponencial (média 1) |
+| Distribuições da GEMM | uniforme positiva, normal padrão |
+| Filtros | aleatório positivo, gaussiano, Sobel horizontal generalizado; `K = 3, 5, 7` |
+| Passos da correlação (`skip_kernel`) | 1 (completa), 2, 3 |
+| Blocos da GEMM | 8, 16, 32, 64, 128 |
+| Passos da GEMM (`skip_k`) | 1 (completa), 2, 4 |
+| Repetições externas | 10 por configuração, com ordem das variantes rotacionada |
+| Otimização | `-O0`, `-O1`, `-O2`, `-O3`, `-Os` (uma campanha por flag) |
+
+### Princípios de medição
+
+- **Somente o kernel é medido.** Leitura de arquivos, alocação, cópia,
+  preparação do filtro, checksum e escrita ficam fora da região cronometrada.
+- O `perf` é ligado e desligado em volta do lote de repetições com
+  `perf stat --delay=-1 --control fd:…`; o tempo vem de `CLOCK_MONOTONIC`
+  dentro do programa.
+- Cada execução repete o kernel até somar 0,2 s (mínimo de 3 repetições),
+  com aquecimento descartado, e reporta a mediana.
+- **Precisão nativa:** entradas, pesos, acumuladores e saídas permanecem em
+  `float` ou em `double`. Nenhuma conversão ocorre dentro do kernel.
+- Sem `-ffast-math`, para não misturar erro do compilador com erro da técnica.
+- Erro numérico calculado depois da medição, contra a referência adequada:
+  `float` completo vs. `double` completo (precisão) e versão aproximada vs.
+  completa de mesma precisão (supressão).
+- Speedups agregados por **média geométrica**.
+
+---
+
+## Ambiente em que o experimento foi executado
+
+| Item | Configuração |
+|---|---|
+| Servidor | **Saruê** — HP ProLiant DL360e Gen8 |
+| Processador | 1 × Intel Xeon E5-2407 v2 @ 2,40 GHz (Ivy Bridge-EN, família 6, modelo 62) |
+| Núcleos | 4 físicos, sem Hyper-Threading |
+| Cache | L1d 4 × 32 KiB · L2 4 × 256 KiB · L3 10 MiB |
+| Vetorização | AVX (256 bits), **sem** AVX2 e **sem** FMA |
+| Memória | 32 GB |
+| Sistema | Ubuntu Server 20.04 · kernel 5.4.0-216-generic |
+| Compilador | GCC 9.4.0 (`-march=native` → `ivybridge`) |
+| `perf` | 5.15.178 |
+| Escalonador | HTCondor (universo `vanilla`, 4 CPUs e 8 GB reservados) |
+| Núcleo do benchmark | CPU lógica 3 (afinidade fixa via `taskset`) |
+| Governor | `powersave` (sem permissão para alterar; registrado com `TCC2_ALLOW_GOVERNOR=1`) |
+| Turbo Boost | desativado (`intel_pstate/no_turbo=1`) |
+| ASLR | desativado |
+| NMI watchdog | ativo (multiplexação verificada; coletas aceitas com ≥ 99%) |
+| `perf_event_paranoid` | 0 (necessário para RAPL em modo sistema) |
+| Energia | `power/energy-pkg/` (o domínio DRAM não está disponível nesta CPU) |
+| Potência ociosa do pacote | 2,58–2,66 W (medida no início e no fim de cada campanha) |
+
+O registro completo (`lscpu`, versões e flags da CPU) está em
+[`docs/AMBIENTE_SARUE.md`](docs/AMBIENTE_SARUE.md).
+
+---
+
+## Como reproduzir
+
+### 1. Requisitos
+
+- Linux x86-64 com acesso aos contadores de desempenho
+- `gcc`, `make`, `python3`, `perf` **≥ 5.11** (precisa aceitar `--delay=-1` e `--control`),
+  `taskset`, `sha256sum`, `mkfifo`
+- Python: `numpy`, `pandas`, `matplotlib`, `scipy` (versões fixadas em `requirements.txt`)
+- Opcional: HTCondor (`condor_submit`) para rodar a campanha sem depender da sessão SSH
+- CPU Intel com RAPL para medir energia (ou `TCC2_ENERGY=0` para desligar)
+
+### 2. Clonar e preparar o ambiente
 
 ```bash
+git clone https://github.com/CSER-UFT/matrix_convolution.git
+cd matrix_convolution/matrix_convolution_03        # escolha a campanha (flag) desejada
+
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install --upgrade pip
 python3 -m pip install -r requirements.txt
 ```
 
-Esta versão do pipeline requer um
-`perf` que aceite `--delay=-1` e `--control` (referência: `perf` 5.11 ou mais
-novo). Confira se as opções aparecem:
+### 3. Verificar o servidor
 
 ```bash
-perf stat -h 2>&1 | grep -E -- '--control|--delay'
-```
-
-Confirme também o acesso aos contadores obrigatórios de instruções e ciclos:
-
-```bash
-perf stat -e instructions:u,cycles:u -- true
-```
-
-O `run_benchmark.sh` faz uma prova adicional com a sintaxe exata de
-`--delay=-1 --control fd:...` e interrompe imediatamente se ela não for
-suportada.
-
-### 2. Governador, permissões e NMI watchdog
-
-```bash
+perf stat -h 2>&1 | grep -E -- '--control|--delay'   # as duas opções devem aparecer
+perf stat -e instructions:u,cycles:u -- true          # contadores obrigatórios
+perf stat -a -e power/energy-pkg/ -- sleep 1          # energia do pacote
 cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor | sort -u
-taskset -c 3 true && echo "CPU 3 permitida: OK"
-cat /proc/sys/kernel/perf_event_paranoid
-cat /proc/sys/kernel/nmi_watchdog
+cat /proc/sys/kernel/perf_event_paranoid              # 0 para energia
+cat /proc/sys/kernel/nmi_watchdog                     # 0 recomendado
 ```
 
-Condição esperada para a campanha definitiva:
-
-```text
-governador: powersave
-CPU usada pelo benchmark: 3
-kernel.perf_event_paranoid: 0
-kernel.nmi_watchdog: 0
-```
-
-O governador já é `powersave` no Saruê e não precisa ser alterado. Se
-necessário, o administrador configura somente as permissões dos contadores:
+Configuração recomendada (requer administrador):
 
 ```bash
+sudo cpupower frequency-set -g performance
 sudo sysctl -w kernel.perf_event_paranoid=0
 sudo sysctl -w kernel.nmi_watchdog=0
 ```
 
-O script confirma que a CPU 3 está em `powersave` e interrompe a campanha se a
-condição for diferente. O valor zero de `perf_event_paranoid` permite a medição
-de energia em modo sistema. O NMI watchdog desligado libera um contador de
-hardware e reduz o risco de multiplexação.
+> Para repetir **exatamente** as condições do TCC, mantenha o governor em
+> `powersave` e exporte `TCC2_ALLOW_GOVERNOR=1` (ver
+> [Como as campanhas foram executadas](#como-as-campanhas-foram-executadas)).
 
-A afinidade com a CPU 3 é necessária para impedir que o sistema migre o
-processo entre núcleos durante uma medição. Isso reduz uma fonte de variação e
-mantém todos os programas sob a mesma condição. A variável `TCC2_CPU` só é
-necessária se o projeto for executado em outra máquina onde a CPU 3 não esteja
-disponível.
-
-### 3. Energia RAPL
-
-Liste os eventos de energia reconhecidos:
+### 4. Gerar as entradas e conferir os hashes
 
 ```bash
-perf list | grep -E 'energy-(pkg|ram)'
-```
-
-Teste cada domínio disponível:
-
-```bash
-perf stat -a -e power/energy-pkg/ -- sleep 1
-perf stat -a -e power/energy-ram/ -- sleep 1
-```
-
-O script precisa encontrar pelo menos um evento RAPL. O Xeon do sarue deve
-oferecer energia do pacote e pode oferecer energia da DRAM. A medição fica
-sempre ativada pelo próprio código: não é necessário definir nenhuma variável
-antes do `--quick` ou do `--full`.
-
-### 4. Entradas, compilação e validação
-
-Use `all`, e não `full`, para gerar tanto as entradas do teste rápido
-(`N = 64` e `128`) quanto as da campanha completa (`N = 512`, `1024` e `2048`):
-
-```bash
-python3 scripts/generate_inputs.py all
+python3 scripts/generate_inputs.py all     # quick (N=64,128) + full (N=512,1024,2048)
 (cd inputs && sha256sum -c SHA256SUMS)
-chmod +x scripts/run_benchmark.sh
+
+# confirma que as entradas são idênticas às usadas no TCC
+diff <(sort inputs/SHA256SUMS) <(sort ../docs/SHA256SUMS_entradas_referencia.txt) \
+  && echo "Entradas idênticas às do experimento original"
+```
+
+> As entradas são iguais para todas as flags. Para economizar tempo, gere-as
+> uma vez e copie a pasta `inputs/` para as demais campanhas.
+
+### 5. Compilar e validar
+
+```bash
+chmod +x scripts/*.sh
 make clean
-make validate
-make vecreport
+make validate      # os seis validadores precisam terminar com "OK:"
+make vecreport     # relatório de vetorização em bin/vecreport.txt
 ```
 
-Os seis validadores precisam terminar com `OK:`. O relatório de vetorização é
-gravado em `bin/vecreport.txt`.
-
-## Teste rápido obrigatório
-
-Execute o pipeline completo com tamanhos pequenos antes de usar o Condor:
+### 6. Teste rápido (obrigatório antes da campanha completa)
 
 ```bash
-timeout 30m scripts/run_benchmark.sh --quick
+TCC2_ALLOW_GOVERNOR=1 timeout 30m scripts/run_benchmark.sh --quick
 ```
 
-O teste foi concluído somente se aparecer `Campanha concluida:` e o diretório
-mais recente contiver manifesto, ambiente e CSVs consolidados:
+O teste foi bem-sucedido se aparecer `Campanha concluida:` e existir
+`results/quick_*/results_summary.csv`. O código de saída `124` indica que o
+teste excedeu 30 minutos.
+
+### 7. Campanha completa
+
+Pelo HTCondor (como no TCC):
 
 ```bash
-QUICK_DIR=$(find results -maxdepth 1 -type d -name 'quick_*' | sort | tail -n1)
-echo "$QUICK_DIR"
-test -n "$QUICK_DIR"
-test -f "$QUICK_DIR/manifest.csv"
-test -f "$QUICK_DIR/environment.txt"
-test -f "$QUICK_DIR/results_raw.csv"
-test -f "$QUICK_DIR/results_summary.csv"
-test -f "$QUICK_DIR/comparisons_raw.csv"
-test -f "$QUICK_DIR/comparisons_summary.csv"
-test -f "$QUICK_DIR/accuracy.csv"
-grep -E '^cpu=|perf version|cpu_governor|perf_event_paranoid|p3_events|perf_scope' \
-  "$QUICK_DIR/environment.txt"
-```
-
-O código de saída `124` do comando `timeout` indica que o teste excedeu 30
-minutos ou ficou bloqueado. Nesse caso, não execute o `full` antes de examinar a
-última mensagem e os arquivos `.err` da campanha.
-
-### Diagnóstico de incompatibilidades
-
-| Mensagem ou comportamento | Causa provável | Ação |
-|---|---|---|
-| `nao aceita '--delay=-1 --control'` | `perf` antigo ou sem suporte ao protocolo de controle | Disponibilizar um `perf` compatível; o Condor não corrige essa limitação. |
-| `evento obrigatorio indisponivel` | permissão do `perf` ou contador indisponível | Conferir `perf_event_paranoid` e testar `instructions:u` e `cycles:u` manualmente. |
-| `nenhum evento RAPL disponivel` | permissão, módulo ou domínio de energia ausente | Conferir `perf list`, testar `energy-pkg`/`energy-ram` e consultar o administrador. |
-| `a campanha exige 'powersave'` | A CPU 3 está usando outro governador | Não execute a campanha até o servidor voltar à condição padrão `powersave`. |
-| `CPU 3 nao permitida` | O job não recebeu acesso à CPU 3 | Conferir a alocação do Condor; em outra máquina, escolher uma CPU fixa com `TCC2_CPU`. |
-| `entrada ausente` | foram geradas somente entradas `full` ou o manifesto está incompleto | Executar `python3 scripts/generate_inputs.py all` e validar `SHA256SUMS`. |
-| `contador ausente ou multiplexado` | NMI watchdog, eventos em excesso ou disputa por contadores | Desligar o NMI watchdog e repetir o `--quick`. |
-| teste sem avanço até o `timeout` | falha na confirmação entre o programa e `perf --control` | Não iniciar o `full`; guardar terminal e `.err` para análise. |
-
-## Campanha completa pelo Condor
-
-Somente depois que o `--quick` e as verificações acima passarem:
-
-```bash
+export TCC2_ALLOW_GOVERNOR=1      # somente se o governor não for "performance"
 condor_submit condor/campanha_full.sub
 condor_q
 ```
 
-Os arquivos de acompanhamento são gravados em `condor/campanha_<Cluster>.out`,
-`.err` e `.log`. O Condor evita que a campanha dependa da sessão SSH, mas não
-impede processos interativos de outros usuários. Rode em horário ocioso: o
-RAPL mede o pacote inteiro e qualquer outra carga entra na energia observada.
+Ou diretamente, sem HTCondor:
 
-Para retomar uma campanha interrompida, edite temporariamente `arguments` em
-`condor/campanha_full.sub` conforme o exemplo comentado no próprio arquivo.
+```bash
+TCC2_ALLOW_GOVERNOR=1 nohup scripts/run_benchmark.sh --full > campanha.log 2>&1 &
+```
 
-Depois da campanha:
+Uma campanha interrompida pode ser retomada com
+`scripts/run_benchmark.sh --full --resume results/full_AAAAMMDD_HHMMSS`.
+
+### 8. Gráficos de uma campanha
 
 ```bash
 make plots DATA=results/full_AAAAMMDD_HHMMSS FIGURES=results/figuras_full
 ```
 
-(ou, com o pacote `.tar.gz` da campanha, `prepare_analysis_data.py` e depois
-`make plots`, que lê `results/analysis_data` por padrão).
+### 9. Comparação entre as cinco flags
 
-Variáveis úteis: `TCC2_REPETITIONS`, `TCC2_MIN_TIME`, `TCC2_MIN_REPS`,
-`TCC2_ENERGY_MIN_TIME`, `TCC2_IDLE_SECONDS` e `TCC2_CPU`. Todas descritas no
-topo do `run_benchmark.sh`. A energia já fica ativada e a CPU padrão já é 3.
+Depois de executar as cinco campanhas, na raiz do repositório:
 
-## Interface dos programas
-
+```bash
+python3 -m pip install -r comparacao_otimizacoes/requirements.txt
+python3 comparacao_otimizacoes/scripts/generate_comparison_plots.py \
+  --campaign O0=matrix_convolution_o0/results/full_AAAAMMDD_HHMMSS \
+  --campaign O1=matrix_convolution_01/results/full_AAAAMMDD_HHMMSS \
+  --campaign O2=matrix_convolution_02/results/full_AAAAMMDD_HHMMSS \
+  --campaign O3=matrix_convolution_03/results/full_AAAAMMDD_HHMMSS \
+  --campaign Os=matrix_convolution_0s/results/full_AAAAMMDD_HHMMSS \
+  --clean
 ```
-bin/conv_linear_{double,float} <matriz.bin> <kernel.bin> [--step S] [--reps R | --min-time T] [--dump arq]
-bin/conv_malloc_{double,float} <matriz.bin> <kernel.bin> [...]
-bin/gemm_{double,float}        <gemm.bin>   <bloco>      [...]
+
+As figuras e tabelas derivadas são gravadas em `comparacao_otimizacoes/results/`.
+
+### Variáveis de ambiente úteis
+
+| Variável | Padrão | Função |
+|---|---|---|
+| `TCC2_CPU` | último núcleo permitido | núcleo em que o benchmark é fixado |
+| `TCC2_REPETITIONS` | 10 (`--full`) | execuções independentes por configuração |
+| `TCC2_MIN_TIME` | 0,2 s | tempo mínimo de kernel por execução (P1 e P2) |
+| `TCC2_MIN_REPS` | 3 | repetições mínimas por execução |
+| `TCC2_ENERGY` | 1 | `0` desliga a passada de energia |
+| `TCC2_ENERGY_MIN_TIME` | 1,0 s | tempo mínimo de kernel na passada de energia |
+| `TCC2_IDLE_SECONDS` | 20 | duração de cada medição de potência ociosa |
+| `TCC2_ALLOW_GOVERNOR` | — | `1` aceita governor diferente de `performance` |
+| `TCC2_MARCH` | `native` | alvo do `-march` |
+
+---
+
+## Como as campanhas foram executadas
+
+Para cada flag, o procedimento no Saruê foi:
+
+1. Copiar o pipeline para uma pasta própria e alterar **somente** `CFLAGS` no `Makefile`.
+2. Gerar as entradas (`generate_inputs.py all`) e conferir `SHA256SUMS`.
+   As cinco campanhas registraram o mesmo manifesto de entradas
+   (`input_manifest_sha256 = 25dcdaea…2e20`).
+3. Rodar `make validate`, `make vecreport` e o teste `--quick`.
+4. Submeter `condor/campanha_full.sub` com `TCC2_ALLOW_GOVERNOR=1`. Dentro do
+   job, `run_benchmark.sh` recompila e revalida os binários no próprio nó,
+   mede a potência ociosa por 20 s, executa as três passadas do `perf` em CPU 3
+   e mede novamente a potência ociosa ao final.
+5. Copiar os CSVs consolidados e gerar as figuras fora do servidor.
+
+| Campanha | Flag | Início | Duração aproximada | Linhas brutas |
+|---|---|---|---|---|
+| O1 | `-O1` | 20/10/2026 16:16 | 22 h 19 min | 10.440 |
+| O2 | `-O2` | 21/10/2026 14:35 | 21 h 47 min | 10.440 |
+| O3 | `-O3` | 22/10/2026 12:22 | 12 h 43 min | 10.440 |
+| Os | `-Os` | 23/10/2026 01:05 | 26 h 35 min | 10.440 |
+| O0 | `-O0` | 28/10/2026 09:05 | 56 h 09 min | 10.440 |
+| **Total** | | | | **52.200** |
+
+Todos os jobs terminaram com código 0, os seis validadores passaram em todas as
+campanhas e nenhuma métrica obrigatória ficou ausente ou não finita.
+
+---
+
+## Dados gerados
+
+Cada campanha produz, em `results/full_AAAAMMDD_HHMMSS/`:
+
+| Arquivo | Conteúdo |
+|---|---|
+| `environment.txt` | hardware, sistema, compilador, governor, eventos, hashes dos binários, commit |
+| `manifest.csv` | lista de configurações executadas |
+| `results_raw.csv` | 10.440 linhas: uma por execução e passada |
+| `results_summary.csv` | 1.044 configurações com média, mediana, desvio padrão e CV |
+| `comparisons_raw.csv` / `comparisons_summary.csv` | 11.820 comparações pareadas (`precision`, `approximation_double`, `approximation_float`, `combined`) com média geométrica |
+| `accuracy.csv` | 1.182 comparações numéricas: `error_rel_norm` (Frobenius, principal), `rmse`, `error_max`, `psnr_db`, `error_abs_mean`, `error_rel_mean_elementwise` |
+| `vecreport.txt` | laços vetorizados pelo GCC |
+
+Os resultados não estão neste repositório; eles são reproduzidos executando o
+pipeline acima.
+
+---
+
+## Principais resultados
+
+| Técnica | Speedup (5 campanhas) | Erro relativo (Frobenius) |
+|---|---|---|
+| `float` completo, `-O3` | 1,62× (GEMM) a 1,91× (correlação contígua) | ~10⁻⁷ |
+| `float` completo, demais flags | ≈ 1× | ~10⁻⁷ |
+| `skip_kernel` passo 2 / 3 | 2,40–2,46× / 4,86–5,03× | fortemente dependente do filtro (Sobel é o pior caso) |
+| `skip_k` passo 2 / 4 | 2,00–2,02× / 3,92–3,99× | uniforme: 0,027 / 0,047 · normal: ≈ 1 / ≈ √3 |
+
+- A precisão simples só trouxe ganho expressivo quando o GCC vetorizou os laços (`-O3`, AVX de 32 bytes).
+- Em entradas normais de média zero, o erro de `skip_k` segue a previsão teórica `√(s − 1)`.
+- A energia do pacote caiu na mesma proporção do tempo; a potência média ficou próxima de 22 W.
+- Os níveis de otimização não alteraram as saídas numéricas (amplitude do erro entre flags = 0).
+
+Detalhes, figuras e discussão estão no texto do TCC.
+
+---
+
+## Como citar
+
+```bibtex
+@misc{arruda2026repositorio,
+  author       = {Vinícius Wanderley Arruda},
+  title        = {Desempenho, Energia e Precisão em Operações Matriciais
+                  Aproximadas em Software: código experimental do TCC2},
+  howpublished = {GitHub},
+  year         = {2026},
+  url          = {https://github.com/CSER-UFT/matrix_convolution}
+}
 ```
 
-`--step 1` é a versão completa. A saída tem `Reps`, `TimeMedian`, `TimeMin`,
-`TimeMean`, `KeptTerms` e `Checksum`.
+O GitHub também exibe o botão **“Cite this repository”** a partir do arquivo
+[`CITATION.cff`](CITATION.cff).
 
-## CSVs gerados
+---
 
-* `results_raw.csv` / `results_summary.csv`: colunas `step`, `kernel_type`,
-  `time_min`, `effective_ghz`, `full_operations`, `effective_gops` e, com
-  energia, `energy_pkg_j`, `energy_ram_j`, `energy_j`, `energy_dynamic_j`,
-  `power_w`, `power_pkg_w`, `edp_js`. Contadores e energia são por execução do
-  kernel.
-* `comparisons_*.csv`: comparações `precision`, `approximation_double`,
-  `approximation_float` e `combined`, com coluna `step`, `time_speedup`,
-  `cycles_speedup`, `energy_saving` e `edp_saving`; resumo com média geométrica
-  (`*_gmean`).
-* `accuracy.csv`: `error_rel_norm` (principal), `psnr_db`, `rmse`, `error_max`,
-  `error_abs_mean` e `error_rel_mean_elementwise` (só para comparar com a
-  campanha anterior).
+<div align="center">
 
-## Gráficos
+Universidade Federal do Tocantins · Curso de Ciência da Computação · 2026
 
-`generate_plots.py` gera 28 figuras em 9 categorias (desempenho, comparações,
-blocos da GEMM, qualidade numérica, compromisso entre erro e tempo, energia,
-microarquitetura, reprodutibilidade e diagnóstico da frequência), com índice em
-`INDICE_GRAFICOS.md`. As figuras que não mostram todas as combinações usam o
-recorte definido no topo do script (`CONV_DIST`, `CONV_KERNEL`, `GEMM_DIST`).
-
-A figura `09_diagnosticos/frequencia_efetiva` serve de controle: no E5-2407 v2,
-ela mostra a estabilidade e a variação da frequência efetiva com o governador
-`powersave`, que deve permanecer igual em toda a campanha.
+</div>

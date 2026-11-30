@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "Se você usar este código, cite-o conforme abaixo."
+title: "Desempenho, Energia e Precisão em Operações Matriciais Aproximadas em Software: código experimental do TCC2"
+authors:
+  - family-names: "Arruda"
+    given-names: "Vinícius Wanderley"
+    affiliation: "Universidade Federal do Tocantins"
+date-released: 2026-11-15
+repository-code: "https://github.com/CSER-UFT/matrix_convolution"
+keywords:
+  - computação aproximada
+  - operações matriciais
+  - GEMM
+  - análise de desempenho
+  - RAPL
+type: software
